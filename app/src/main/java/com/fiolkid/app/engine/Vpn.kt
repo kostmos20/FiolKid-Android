@@ -393,6 +393,9 @@ object Vpn {
         var ai: List<String> = emptyList()
         var blocked: List<String> = emptyList()
         var discord: List<String> = emptyList()
+        /** Наши сайты (own-domains.txt): домены и подсети, всегда через VPN. */
+        var own: List<String> = emptyList()
+        var ownCidr: List<String> = emptyList()
 
         val youTube = listOf(
             "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com", "youtube-nocookie.com", "youtubekids.com",
@@ -400,10 +403,22 @@ object Vpn {
             "wide-youtube.l.google.com", "youtube-ui.l.google.com", "yt.be",
         )
 
+        /** Строки списка без комментариев и пустых. */
+        fun parse(lines: List<String>) = lines.map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }
+
+        /** Наши сайты: строки с «/» — подсети, остальные — домены. */
+        fun loadOwn(lines: List<String>) {
+            val (nets, domains) = parse(lines).partition { '/' in it }
+            own = domains
+            ownCidr = nets
+        }
+
         fun load(context: Context) {
-            fun read(name: String) = runCatching {
+            fun lines(name: String) = runCatching {
                 context.assets.open("vpn/$name").bufferedReader().readLines()
-            }.getOrDefault(emptyList()).map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }
+            }.getOrDefault(emptyList())
+            fun read(name: String) = parse(lines(name))
+            loadOwn(lines("own-domains.txt"))
             telegramCidr = read("telegram-cidr.txt")
             blockedCidr = read("blocked-cidr.txt")
             telegram = read("telegram-domains.txt")
@@ -453,7 +468,6 @@ object AmneziaKey {
 object SingBoxConfig {
     fun build(servers: List<ProxyServer>, port: Int, dpiPort: Int, dns: String, discordViaVpn: Boolean): String {
         require(servers.isNotEmpty()) { "Нет ни одного сервера" }
-        val lists = Vpn.Lists
         val tags = servers.indices.map { "s$it" }
         val outbounds = mutableListOf<Any?>(
             mapOf(
@@ -466,14 +480,31 @@ object SingBoxConfig {
         servers.forEachIndexed { i, server -> outbounds += server.outbound + ("tag" to tags[i]) }
         outbounds += mapOf("type" to "socks", "tag" to "dpi", "server" to "127.0.0.1", "server_port" to dpiPort, "version" to "5")
 
+        val config = mapOf(
+            "log" to mapOf("level" to "warn"),
+            "dns" to mapOf("servers" to listOf(mapOf("type" to "udp", "tag" to "net", "server" to dns))),
+            "inbounds" to listOf(mapOf("type" to "mixed", "tag" to "in", "listen" to "127.0.0.1", "listen_port" to port)),
+            "outbounds" to outbounds,
+            "route" to mapOf("rules" to rules(discordViaVpn), "final" to "dpi", "default_domain_resolver" to "net"),
+        )
+        return Json.write(config)
+    }
+
+    /** Раскладка по спискам: правила sing-box по порядку, первое совпавшее решает. */
+    fun rules(discordViaVpn: Boolean): List<Map<String, Any?>> {
+        val lists = Vpn.Lists
         fun suffixes(list: List<String>) = list.map { it.trimStart('.') }.filter { it.isNotEmpty() && '/' !in it }.distinct()
-        val rules = mutableListOf<Any?>(
+        val rules = mutableListOf<Map<String, Any?>>(
             // Имя сайта — из начала TLS-соединения: адреса приходят из VPN уже числами
             mapOf("action" to "sniff"),
             // DNS — как без подписки, через byedpi
             mapOf("port" to 53, "outbound" to "dpi"),
             mapOf("protocol" to "bittorrent", "outbound" to "dpi"),
         )
+        // Наши сайты — всегда через VPN, раньше остальных правил (суффикс покрывает и поддомены)
+        val own = suffixes(lists.own)
+        if (own.isNotEmpty()) rules += mapOf("domain_suffix" to own, "outbound" to "vpn")
+        if (lists.ownCidr.isNotEmpty()) rules += mapOf("ip_cidr" to lists.ownCidr.distinct(), "outbound" to "vpn")
         // Discord, как на компьютере, — через обход; в VPN только в запасном режиме
         if (!discordViaVpn) rules += mapOf("domain_suffix" to suffixes(lists.discord), "network" to "tcp", "outbound" to "dpi")
         rules += mapOf("ip_cidr" to (lists.telegramCidr + lists.blockedCidr).distinct(), "outbound" to "vpn")
@@ -483,14 +514,6 @@ object SingBoxConfig {
         )
         // Звонки Telegram и WhatsApp, голос Discord — UDP на меняющиеся адреса: весь UDP (кроме DNS) — через VPN
         rules += mapOf("network" to "udp", "outbound" to "vpn")
-
-        val config = mapOf(
-            "log" to mapOf("level" to "warn"),
-            "dns" to mapOf("servers" to listOf(mapOf("type" to "udp", "tag" to "net", "server" to dns))),
-            "inbounds" to listOf(mapOf("type" to "mixed", "tag" to "in", "listen" to "127.0.0.1", "listen_port" to port)),
-            "outbounds" to outbounds,
-            "route" to mapOf("rules" to rules, "final" to "dpi", "default_domain_resolver" to "net"),
-        )
-        return Json.write(config)
+        return rules
     }
 }

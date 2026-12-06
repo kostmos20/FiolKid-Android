@@ -199,11 +199,39 @@ class SubscriptionTest {
         Vpn.Lists.ai = listOf("chatgpt.com", "claude.ai")
         Vpn.Lists.blocked = listOf(".ua", "discord.com", "youtube.com", "instagram.com")
         Vpn.Lists.discord = listOf("discord.com", "discord.gg")
+        Vpn.Lists.loadOwn(File("src/main/assets/vpn/own-domains.txt").readLines() + "203.0.113.0/24")
         val servers = SubscriptionParser.parse(links.joinToString("\n")).servers
         for (discordViaVpn in listOf(true, false)) {
             val config = SingBoxConfig.build(Vpn.select(servers), Vpn.PORT, Engine.PORT, "77.88.8.8", discordViaVpn)
             assertTrue(config, "\"final\": \"dpi\"" in config && "\"outbound\": \"vpn\"" in config)
             check(config)
+        }
+    }
+
+    /**
+     * Наши сайты из own-domains.txt: workers.dev идёт в VPN первым же правилом после DNS, и суффикс
+     * (как его понимает sing-box: сам домен или его поддомен) покрывает сайт накладных.
+     */
+    @Test
+    fun ownSitesGoThroughVpnFirst() {
+        Vpn.Lists.loadOwn(File("src/main/assets/vpn/own-domains.txt").readLines())
+        assertTrue(Vpn.Lists.own.toString(), "workers.dev" in Vpn.Lists.own)
+        assertTrue(Vpn.Lists.ownCidr.isEmpty())
+
+        Vpn.Lists.discord = listOf("discord.com", "workers.dev")
+        for (discordViaVpn in listOf(true, false)) {
+            // Первое правило по именам сайтов (до него только sniff, DNS и торренты) — наши сайты в VPN
+            val first = SingBoxConfig.rules(discordViaVpn).first { it["domain_suffix"] != null }
+            assertEquals("vpn", first["outbound"])
+            val suffixes = first["domain_suffix"] as List<*>
+            assertTrue(suffixes.toString(), "workers.dev" in suffixes)
+
+            // Как sing-box понимает domain_suffix без точки впереди: сам домен или любой его поддомен
+            fun viaVpn(host: String) = suffixes.any { host == it || host.endsWith(".$it") }
+            assertTrue(viaVpn("finansi.planrazrabotki.workers.dev"))
+            assertTrue(viaVpn("workers.dev"))
+            assertTrue(!viaVpn("notworkers.dev"))
+            assertTrue(!viaVpn("workers.dev.example.com"))
         }
     }
 }
